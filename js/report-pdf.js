@@ -1,5 +1,5 @@
 // ===============================
-// LIAN INSPECTOR - REPORT PDF ENGINE (V111 CLEAR PHOTO RETRY STATUS)
+// LIAN INSPECTOR - REPORT PDF ENGINE (V116 FAST PHOTO PIPELINE)
 // ===============================
 // Fokus versi ini:
 // - Tidak memakai A4 dan tidak memotong halaman.
@@ -10,7 +10,7 @@
 (function () {
     'use strict';
 
-    const TAG = '[report-pdf v113-portrait-photos]';
+    const TAG = '[report-pdf v116-fast-photo-pipeline]';
     const JSPDF_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
     const HTML2CANVAS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';
     const LIBRARY_LOAD_TIMEOUT_MS = 20000;
@@ -45,6 +45,7 @@
     let exportInProgress = false;
     let overlayProgress = 0;
     let exportFallbackMode = false;
+    const staticReportImageCache = new Map();
 
     function cleanText(value) {
         return String(value ?? '')
@@ -187,6 +188,23 @@
             .lian-pdf-export-sandbox-v84 .report-no-print {
                 display: none !important;
             }
+            .lian-pdf-export-sandbox-v84 .lian-inspector-note-export-v115 {
+                width: 100% !important;
+                min-height: 76px !important;
+                height: auto !important;
+                overflow: visible !important;
+                white-space: pre-wrap !important;
+                overflow-wrap: anywhere !important;
+                word-break: break-word !important;
+                border: 1px solid #cbd5e1 !important;
+                border-radius: 12px !important;
+                padding: 10px 11px !important;
+                font-size: 12px !important;
+                line-height: 1.45 !important;
+                font-weight: 650 !important;
+                color: #0f172a !important;
+                background: #f8fafc !important;
+            }
             /* Kunci foto tetap 2 kolom seperti tampilan report aplikasi, bukan 3 kolom. */
             .lian-pdf-export-sandbox-v84 .report-photo-grid {
                 display: grid !important;
@@ -288,6 +306,38 @@
                 display: grid !important;
                 grid-template-columns: minmax(0, 1fr) 18px !important;
             }
+            .lian-pdf-export-sandbox-v84 .report-status-dot,
+            .lian-pdf-export-sandbox-v84 .report-point-row > span:last-child {
+                width: 16px !important;
+                height: 16px !important;
+                min-width: 16px !important;
+                min-height: 16px !important;
+                border: 2px solid #ffffff !important;
+                border-radius: 999px !important;
+                box-shadow: none !important;
+                opacity: 1 !important;
+                filter: none !important;
+                transform: none !important;
+                box-sizing: border-box !important;
+                display: inline-block !important;
+                print-color-adjust: exact !important;
+                -webkit-print-color-adjust: exact !important;
+            }
+            .lian-pdf-export-sandbox-v84 .report-legend-dot,
+            .lian-pdf-export-sandbox-v84 .report-point-legend > span > span:first-child {
+                width: 14px !important;
+                height: 14px !important;
+                min-width: 14px !important;
+                min-height: 14px !important;
+                border-radius: 999px !important;
+                box-shadow: none !important;
+                opacity: 1 !important;
+                filter: none !important;
+                transform: none !important;
+                display: inline-block !important;
+                print-color-adjust: exact !important;
+                -webkit-print-color-adjust: exact !important;
+            }
 
             /* Tambahan aman tanpa mengubah desain besar: cegah teks kecil di area logo terklip. */
             .lian-pdf-export-sandbox-v84 .report-top,
@@ -323,7 +373,7 @@
                 overflow: visible !important;
             }
             .lian-pdf-export-sandbox-v84 .report-client-bar > div {
-                display: flex !important;
+                display: block !important;
                 align-items: center !important;
                 min-height: 22px !important;
                 line-height: 1.36 !important;
@@ -348,18 +398,6 @@
                 align-items: center !important;
                 overflow: visible !important;
             }
-            .lian-pdf-export-sandbox-v84 .report-guarantee-badge > div:first-of-type {
-                display: flex !important;
-                align-items: center !important;
-                justify-content: center !important;
-                line-height: 1 !important;
-                overflow: visible !important;
-            }
-            .lian-pdf-export-sandbox-v84 .report-guarantee-badge > div:first-of-type {
-                transform: translateY(-2px) !important;
-            }
-
-
             /* V93: baseline aman tanpa mengubah bentuk komponen.
                Jangan mengubah display elemen teks menjadi flex/block karena itu merusak ikon indikator.
                Cukup angkat teks sedikit dan pastikan overflow tidak memotong. */
@@ -392,34 +430,30 @@
                 line-height: 1.28 !important;
                 overflow: visible !important;
             }
-            /* Kembalikan indikator seperti tampilan aplikasi: lingkaran, bukan pill. */
+            /* Badge laporan saat ini berbasis JPG, bukan ikon div versi lama. */
             .lian-pdf-export-sandbox-v84 .report-guarantee-badge {
                 text-align: center !important;
                 overflow: visible !important;
             }
-            .lian-pdf-export-sandbox-v84 .report-guarantee-badge > div:first-of-type {
-                width: 44px !important;
-                height: 44px !important;
-                min-width: 44px !important;
-                max-width: 44px !important;
-                min-height: 44px !important;
-                max-height: 44px !important;
-                border-radius: 999px !important;
+            .lian-pdf-export-sandbox-v84 .report-guarantee-badge img {
+                width: 100% !important;
+                max-width: 170px !important;
+                height: auto !important;
+                min-height: 0 !important;
+                object-fit: contain !important;
+                object-position: center center !important;
+                margin: 0 auto !important;
+                opacity: 1 !important;
+                display: block !important;
+            }
+            .lian-pdf-export-sandbox-v84 .report-static-image-fallback {
+                min-height: 100px !important;
                 display: flex !important;
                 align-items: center !important;
                 justify-content: center !important;
-                margin-left: auto !important;
-                margin-right: auto !important;
-                margin-bottom: 8px !important;
-                line-height: 1 !important;
-                overflow: hidden !important;
-                transform: none !important;
-            }
-            .lian-pdf-export-sandbox-v84 .report-guarantee-badge > div:first-of-type * {
-                line-height: 1 !important;
-            }
-            .lian-pdf-export-sandbox-v84 .report-guarantee-badge > div:not(:first-of-type) {
-                line-height: 1.28 !important;
+                padding: 14px !important;
+                line-height: 1.3 !important;
+                overflow: visible !important;
             }
             .lian-pdf-export-sandbox-v84 [data-photo-loading="true"],
             .lian-pdf-export-sandbox-v84 [data-photo-fallback="true"] {
@@ -442,11 +476,6 @@
                 line-height: 1 !important;
                 transform: translateY(-1px) !important;
                 white-space: nowrap !important;
-            }
-            .lian-pdf-export-sandbox-v84 .__lian-guarantee-icon-lift {
-                display: inline-block !important;
-                line-height: 1 !important;
-                transform: translateY(-5px) !important;
             }
             .lian-pdf-export-sandbox-v84 .__lian-final-score-lift {
                 display: inline-block !important;
@@ -740,6 +769,89 @@
         ]);
     }
 
+    function blobToDataUrl(blob) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(reader.error || new Error('Gagal membaca aset gambar'));
+            reader.readAsDataURL(blob);
+        });
+    }
+
+    async function getStaticReportImageDataUrl(source) {
+        const rawSource = String(source || '').trim();
+        if (!rawSource) throw new Error('Sumber aset gambar kosong');
+        if (rawSource.startsWith('data:image/')) return rawSource;
+
+        const absoluteSource = new URL(rawSource, document.baseURI).href;
+        if (staticReportImageCache.has(absoluteSource)) {
+            return staticReportImageCache.get(absoluteSource);
+        }
+
+        const response = await fetch(absoluteSource, {
+            method: 'GET',
+            cache: 'force-cache',
+            credentials: 'same-origin'
+        });
+        if (!response.ok) {
+            throw new Error(`Aset gambar gagal dimuat (HTTP ${response.status})`);
+        }
+
+        const blob = await response.blob();
+        if (!String(blob.type || '').startsWith('image/')) {
+            throw new Error('Respons aset bukan gambar');
+        }
+
+        const dataUrl = await blobToDataUrl(blob);
+        staticReportImageCache.set(absoluteSource, dataUrl);
+        return dataUrl;
+    }
+
+    function replaceStaticImageWithFallback(img) {
+        if (!img) return;
+        const badge = img.closest('.report-guarantee-badge');
+        if (badge) {
+            const fallback = document.createElement('div');
+            fallback.className = 'report-static-image-fallback';
+            fallback.textContent = img.alt || 'Indikator laporan';
+            fallback.style.cssText = 'padding:18px 10px;font-size:12px;font-weight:900;color:#0f172a;text-align:center;';
+            img.replaceWith(fallback);
+            return;
+        }
+
+        img.style.display = 'none';
+        const textFallback = img.nextElementSibling;
+        if (textFallback) textFallback.style.display = 'block';
+    }
+
+    async function ensureStaticReportImages(clone) {
+        const images = Array.from(clone.querySelectorAll(
+            '.report-top img, .report-guarantee-badge img'
+        ));
+        let ready = 0;
+
+        await runWithConcurrency(images, 2, async img => {
+            const source = String(img.getAttribute('src') || img.src || '').trim();
+            let imageReady = false;
+
+            try {
+                const dataUrl = await getStaticReportImageDataUrl(source);
+                imageReady = await setExportImageSource(img, dataUrl, 10000);
+            } catch (error) {
+                console.warn(TAG, 'Aset statis PDF gagal dijadikan data URL:', source, error?.message || error);
+                imageReady = await waitForImageReady(img, 5000);
+            }
+
+            if (imageReady) {
+                ready += 1;
+            } else {
+                replaceStaticImageWithFallback(img);
+            }
+        });
+
+        return { ready, total: images.length };
+    }
+
     async function runWithConcurrency(items, limit, worker) {
         const queue = [...items];
         const runnerCount = Math.min(Math.max(1, limit), queue.length);
@@ -878,6 +990,7 @@
             const thumbnailBatchFetcher = window.__LIAN_REPORT_PHOTO_THUMBNAIL_BATCH_FETCHER_V1;
             const thumbnailFetcher = window.__LIAN_REPORT_PHOTO_THUMBNAIL_FETCHER_V1;
             const thumbnailCache = window.__LIAN_REPORT_PHOTO_THUMBNAIL_CACHE_V1;
+            const thumbnailWarmer = window.__LIAN_REPORT_PHOTO_THUMBNAIL_WARMER_V1;
             let completed = 0;
             let available = 0;
 
@@ -953,9 +1066,24 @@
                 );
             };
 
+            const allFileIds = [...new Set(images.map(getImageFileId).filter(Boolean))];
+            if (typeof thumbnailWarmer === 'function' && allFileIds.length > 0) {
+                updateOverlay(
+                    `Menyelesaikan penyiapan ${allFileIds.length} foto...`,
+                    fileName,
+                    20,
+                    false
+                );
+                try {
+                    await thumbnailWarmer(allFileIds);
+                } catch (error) {
+                    console.warn(TAG, 'Pemanasan thumbnail belum lengkap, dilanjutkan dengan fallback:', error?.message || error);
+                }
+            }
+
             const chunks = [];
-            for (let index = 0; index < images.length; index += 4) {
-                chunks.push(images.slice(index, index + 4));
+            for (let index = 0; index < images.length; index += 6) {
+                chunks.push(images.slice(index, index + 6));
             }
 
             if (typeof thumbnailBatchFetcher === 'function') {
@@ -1157,8 +1285,9 @@
         clone.querySelectorAll('*').forEach(el => {
             const tag = el.tagName;
             if (!textCandidateTags.has(tag)) return;
+            if (el.closest('.lian-inspector-note-export-v115')) return;
             if (el.closest('.report-photo-grid [data-photo-loading="true"], .report-photo-grid [data-photo-fallback="true"]')) return;
-            if (el.closest('.report-guarantee-badge') && el.matches('.report-guarantee-badge > div:first-of-type, .report-guarantee-badge > div:first-of-type *')) return;
+            if (el.closest('.report-guarantee-badge')) return;
             if (el.closest('svg, canvas, video')) return;
 
             const rawText = cleanText(el.textContent || '');
@@ -1186,6 +1315,25 @@
             el.style.setProperty('vertical-align', 'middle', 'important');
             el.style.setProperty('overflow', 'visible', 'important');
         });
+    }
+
+    function replaceInspectorNoteForExport(root, clone) {
+        const target = clone?.querySelector?.('#lianInspectorFinalNoteV125');
+        if (!target) return;
+
+        const source = root?.querySelector?.('#lianInspectorFinalNoteV125');
+        const value = String(
+            source?.value ?? target.value ?? target.textContent ?? ''
+        ).replace(/\r\n?/g, '\n');
+
+        const noteBlock = document.createElement('div');
+        noteBlock.id = 'lianInspectorFinalNoteExportV115';
+        noteBlock.className = 'lian-inspector-note-export-v115';
+        noteBlock.setAttribute('aria-label', 'Catatan Inspector');
+        noteBlock.textContent = value;
+        target.replaceWith(noteBlock);
+
+        clone.querySelector('#lianInspectorNoteSaveStatusV125')?.remove();
     }
 
     function wrapElementContentsForLift(el, className) {
@@ -1249,13 +1397,7 @@
             wrapElementContentsForLift(chip, '__lian-chip-inner-lift');
         });
 
-        // 2) Indikator Bebas Tabrak/Banjir/Nomor Rangka: naikkan ikon saja ±5px,
-        // lingkaran tetap di posisi dan bentuk aslinya.
-        clone.querySelectorAll('.report-guarantee-badge > div:first-of-type').forEach(iconCircle => {
-            wrapElementContentsForLift(iconCircle, '__lian-guarantee-icon-lift');
-        });
-
-        // 3) Penilaian Akhir: 64% diturunkan 2px dari V96 (net naik ±4px), Grade D tetap di posisi V96.
+        // 2) Penilaian Akhir: 64% diturunkan 2px dari V96 (net naik ±4px), Grade D tetap di posisi V96.
         const scoreEl = clone.querySelector('#reportEditableScorePercent');
         if (scoreEl) {
             scoreEl.classList.add('__lian-final-score-lift');
@@ -1267,7 +1409,7 @@
         const gradeEl = clone.querySelector('#reportEditableScoreGrade');
         if (gradeEl) gradeEl.classList.add('__lian-final-grade-lift');
 
-        // 3b) Temuan Penting: teks chip Rusak/Perhatian dinaikkan ±0.7px di dalam chip.
+        // 2b) Temuan Penting: teks chip Rusak/Perhatian dinaikkan ±0.7px di dalam chip.
         clone.querySelectorAll('.report-findings-grid > div > div:first-child > div:last-child').forEach(statusChip => {
             const text = cleanText(statusChip.textContent || '');
             if (/Rusak|Perhatian/i.test(text)) {
@@ -1338,8 +1480,8 @@
         });
 
         // Pastikan tidak ada lazy image yang belum kebaca.
-        // Foto dokumentasi memakai frame portrait seragam. `contain` menjaga
-        // seluruh isi foto tetap terlihat tanpa diputar atau dipotong.
+        // Foto dokumentasi memakai frame portrait seragam. Foto landscape sudah
+        // diputar pada tahap sumber; `contain` menjaga hasilnya tidak terpotong.
         clone.querySelectorAll('img').forEach(img => {
             img.setAttribute('loading', 'eager');
             img.style.setProperty('max-width', '100%', 'important');
@@ -1377,6 +1519,46 @@
         forceGrid('.report-findings-grid', 'repeat(3, minmax(0, 1fr))', '10px');
         forceGrid('.report-point-grid', '1fr 1fr');
         forceGrid('.report-photo-grid', 'repeat(2, minmax(0, 1fr))', '16px');
+
+        const statusDots = clone.querySelectorAll(
+            '.report-status-dot, .report-point-row > span:last-child'
+        );
+        statusDots.forEach(dot => {
+            const color = String(
+                dot.dataset.reportColor || dot.style.backgroundColor || '#079455'
+            ).trim();
+            dot.classList.add('report-status-dot');
+            dot.style.setProperty('background-color', color, 'important');
+            dot.style.setProperty('color', color, 'important');
+            dot.style.setProperty('width', '16px', 'important');
+            dot.style.setProperty('height', '16px', 'important');
+            dot.style.setProperty('min-width', '16px', 'important');
+            dot.style.setProperty('min-height', '16px', 'important');
+            dot.style.setProperty('border', '2px solid #ffffff', 'important');
+            dot.style.setProperty('border-radius', '999px', 'important');
+            dot.style.setProperty('box-shadow', 'none', 'important');
+            dot.style.setProperty('opacity', '1', 'important');
+            dot.style.setProperty('display', 'inline-block', 'important');
+        });
+
+        const legendDots = clone.querySelectorAll(
+            '.report-legend-dot, .report-point-legend > span > span:first-child'
+        );
+        legendDots.forEach(dot => {
+            const color = String(
+                dot.dataset.reportColor || dot.style.backgroundColor || '#079455'
+            ).trim();
+            dot.classList.add('report-legend-dot');
+            dot.style.setProperty('background-color', color, 'important');
+            dot.style.setProperty('color', color, 'important');
+            dot.style.setProperty('width', '14px', 'important');
+            dot.style.setProperty('height', '14px', 'important');
+            dot.style.setProperty('min-width', '14px', 'important');
+            dot.style.setProperty('min-height', '14px', 'important');
+            dot.style.setProperty('box-shadow', 'none', 'important');
+            dot.style.setProperty('opacity', '1', 'important');
+            dot.style.setProperty('display', 'inline-block', 'important');
+        });
 
         clone.querySelectorAll('.report-top img').forEach(img => {
             img.style.setProperty('height', '72px', 'important');
@@ -1430,30 +1612,6 @@
             el.style.setProperty('text-align', 'center', 'important');
             el.style.setProperty('overflow', 'visible', 'important');
         });
-        clone.querySelectorAll('.report-guarantee-badge > div:first-of-type').forEach(el => {
-            el.style.setProperty('width', '44px', 'important');
-            el.style.setProperty('height', '44px', 'important');
-            el.style.setProperty('min-width', '44px', 'important');
-            el.style.setProperty('max-width', '44px', 'important');
-            el.style.setProperty('min-height', '44px', 'important');
-            el.style.setProperty('max-height', '44px', 'important');
-            el.style.setProperty('border-radius', '999px', 'important');
-            el.style.setProperty('display', 'flex', 'important');
-            el.style.setProperty('align-items', 'center', 'important');
-            el.style.setProperty('justify-content', 'center', 'important');
-            el.style.setProperty('margin-left', 'auto', 'important');
-            el.style.setProperty('margin-right', 'auto', 'important');
-            el.style.setProperty('margin-bottom', '8px', 'important');
-            el.style.setProperty('line-height', '1', 'important');
-            el.style.setProperty('overflow', 'hidden', 'important');
-            el.style.setProperty('transform', 'none', 'important');
-        });
-        clone.querySelectorAll('.report-guarantee-badge > div:not(:first-of-type)').forEach(el => {
-            el.style.setProperty('line-height', '1.28', 'important');
-            el.style.setProperty('overflow', 'visible', 'important');
-            el.style.removeProperty('transform');
-        });
-
         applyTextBaselineCorrection(clone);
         applyTargetedMicroAdjustmentsV97(clone);
         ensureFooterSafeBottomV98(clone);
@@ -1463,6 +1621,10 @@
         const root = getReportRoot();
         const widthPx = getActualReportWidth(root);
         const clone = root.cloneNode(true);
+
+        // Nilai aktif textarea tidak selalu ikut dalam cloneNode. Ubah catatan
+        // menjadi blok teks penuh agar Enter dan wrap tercetak apa adanya.
+        replaceInspectorNoteForExport(root, clone);
 
         const sandbox = document.createElement('div');
         sandbox.className = 'lian-pdf-export-sandbox-v84';
@@ -1891,6 +2053,10 @@
             const widthPx = cloneInfo.widthPx;
             markExportStage('clone report siap');
 
+            updateOverlay('Menyiapkan logo dan indikator laporan...', fileName, 20, false);
+            const staticImages = await ensureStaticReportImages(clone);
+            markExportStage(`${staticImages.ready}/${staticImages.total} aset statis siap`);
+
             const exportPhotoCount = await ensureExportPhotoSources(clone, fileName, (done, total) => {
                 const ratio = total > 0 ? done / total : 1;
                 updateOverlay(`Memastikan sumber foto (${Math.min(done, total)}/${total})...`, fileName, 20 + (ratio * 38), false);
@@ -2033,10 +2199,10 @@
         configureButtons,
         refreshPhotoReadiness,
         getFileName,
-        version: 'v113-portrait-photos'
+        version: 'v116-fast-photo-pipeline'
     };
 
     ensureUiStyle();
     setTimeout(() => configureButtons(), 250);
-    console.log('✅ report-pdf.js v111 clear photo retry loaded');
+    console.log('✅ report-pdf.js v116 fast photo pipeline loaded');
 })();

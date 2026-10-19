@@ -2129,6 +2129,8 @@ async function restoreOfflineDraft(options = {}) {
 
         const REPORT_PHOTO_CACHE = window.__REPORT_PHOTO_CACHE || (window.__REPORT_PHOTO_CACHE = new Map());
         const REPORT_PHOTO_THUMBNAIL_CACHE = window.__REPORT_PHOTO_THUMBNAIL_CACHE || (window.__REPORT_PHOTO_THUMBNAIL_CACHE = new Map());
+        const REPORT_PHOTO_THUMBNAIL_PENDING = window.__REPORT_PHOTO_THUMBNAIL_PENDING ||
+            (window.__REPORT_PHOTO_THUMBNAIL_PENDING = new Map());
 
         function openReportPhotoPreview(src, label = 'Foto Dokumentasi') {
             const finalSrc = String(src || '').trim();
@@ -2496,78 +2498,127 @@ async function restoreOfflineDraft(options = {}) {
             if (REPORT_PHOTO_THUMBNAIL_CACHE.has(fileId)) {
                 return REPORT_PHOTO_THUMBNAIL_CACHE.get(fileId);
             }
+            if (REPORT_PHOTO_THUMBNAIL_PENDING.has(fileId)) {
+                return REPORT_PHOTO_THUMBNAIL_PENDING.get(fileId);
+            }
             if (typeof GAS_UPLOAD_URL === 'undefined' || !GAS_UPLOAD_URL) {
                 throw new Error('GAS_UPLOAD_URL belum tersedia');
             }
 
-            const separator = GAS_UPLOAD_URL.includes('?') ? '&' : '?';
-            const thumbnailProxyUrl = `${GAS_UPLOAD_URL}${separator}action=getThumbnail&fileId=${encodeURIComponent(fileId)}`;
-            const response = await fetchReportPhotoRequestWithRetry(
-                thumbnailProxyUrl,
-                { method: 'GET' },
-                15000,
-                2
-            );
-            const text = await response.text();
-            let result = null;
-            try {
-                result = JSON.parse(text);
-            } catch (_) {
-                throw new Error('Response thumbnail GAS bukan JSON valid');
-            }
+            let requestPromise = null;
+            requestPromise = (async () => {
+                const separator = GAS_UPLOAD_URL.includes('?') ? '&' : '?';
+                const thumbnailProxyUrl = `${GAS_UPLOAD_URL}${separator}action=getThumbnail&fileId=${encodeURIComponent(fileId)}`;
+                const response = await fetchReportPhotoRequestWithRetry(
+                    thumbnailProxyUrl,
+                    { method: 'GET' },
+                    15000,
+                    2
+                );
+                const text = await response.text();
+                let result = null;
+                try {
+                    result = JSON.parse(text);
+                } catch (_) {
+                    throw new Error('Response thumbnail GAS bukan JSON valid');
+                }
 
-            if (!result.success || !String(result.dataUrl || '').startsWith('data:image/')) {
-                throw new Error(result.error || 'GAS tidak mengembalikan thumbnail data URL');
-            }
-            REPORT_PHOTO_THUMBNAIL_CACHE.set(fileId, result.dataUrl);
-            return result.dataUrl;
+                if (!result.success || !String(result.dataUrl || '').startsWith('data:image/')) {
+                    throw new Error(result.error || 'GAS tidak mengembalikan thumbnail data URL');
+                }
+                REPORT_PHOTO_THUMBNAIL_CACHE.set(fileId, result.dataUrl);
+                return result.dataUrl;
+            })().finally(() => {
+                if (REPORT_PHOTO_THUMBNAIL_PENDING.get(fileId) === requestPromise) {
+                    REPORT_PHOTO_THUMBNAIL_PENDING.delete(fileId);
+                }
+            });
+
+            REPORT_PHOTO_THUMBNAIL_PENDING.set(fileId, requestPromise);
+            return requestPromise;
         }
 
         async function fetchReportPhotoThumbnailBatchDataUrls(fileIds = []) {
-            const uniqueIds = [...new Set((fileIds || []).filter(Boolean))]
-                .filter(fileId => !REPORT_PHOTO_THUMBNAIL_CACHE.has(fileId));
+            const requestedIds = [...new Set((fileIds || []).filter(Boolean))];
+            const uniqueIds = requestedIds.filter(fileId =>
+                !REPORT_PHOTO_THUMBNAIL_CACHE.has(fileId) &&
+                !REPORT_PHOTO_THUMBNAIL_PENDING.has(fileId)
+            );
 
-            if (uniqueIds.length === 0) {
-                return { ok: true, loaded: 0 };
+            if (requestedIds.length === 0) {
+                return { ok: true, loaded: 0, failed: 0 };
             }
 
             if (typeof GAS_UPLOAD_URL === 'undefined' || !GAS_UPLOAD_URL) {
                 throw new Error('GAS_UPLOAD_URL belum tersedia');
             }
 
-            const separator = GAS_UPLOAD_URL.includes('?') ? '&' : '?';
-            const query = uniqueIds
-                .map(fileId => encodeURIComponent(fileId))
-                .join(',');
-            const batchUrl = `${GAS_UPLOAD_URL}${separator}action=getImages&fileIds=${query}`;
-            const response = await fetchReportPhotoRequestWithRetry(
-                batchUrl,
-                { method: 'GET' },
-                20000,
-                2
-            );
+            if (uniqueIds.length > 0) {
+                let batchPromise = null;
+                batchPromise = (async () => {
+                    const separator = GAS_UPLOAD_URL.includes('?') ? '&' : '?';
+                    const query = uniqueIds
+                        .map(fileId => encodeURIComponent(fileId))
+                        .join(',');
+                    const batchUrl = `${GAS_UPLOAD_URL}${separator}action=getImages&fileIds=${query}`;
+                    const response = await fetchReportPhotoRequestWithRetry(
+                        batchUrl,
+                        { method: 'GET' },
+                        20000,
+                        2
+                    );
 
-            const text = await response.text();
-            let result = null;
-            try {
-                result = JSON.parse(text);
-            } catch (_) {
-                throw new Error('Response thumbnail batch GAS bukan JSON valid');
+                    const text = await response.text();
+                    let result = null;
+                    try {
+                        result = JSON.parse(text);
+                    } catch (_) {
+                        throw new Error('Response thumbnail batch GAS bukan JSON valid');
+                    }
+
+                    if (!result.success || !Array.isArray(result.images)) {
+                        throw new Error(result.error || 'GAS thumbnail batch tidak mengembalikan images');
+                    }
+
+                    result.images.forEach(image => {
+                        if (!image?.fileId || !image.success) return;
+                        if (!String(image.dataUrl || '').startsWith('data:image/')) return;
+                        REPORT_PHOTO_THUMBNAIL_CACHE.set(image.fileId, image.dataUrl);
+                    });
+                })();
+
+                uniqueIds.forEach(fileId => {
+                    let filePromise = null;
+                    filePromise = batchPromise.then(() => {
+                        const source = REPORT_PHOTO_THUMBNAIL_CACHE.get(fileId);
+                        if (!source) throw new Error(`Thumbnail ${fileId} tidak dikembalikan GAS`);
+                        return source;
+                    }).finally(() => {
+                        if (REPORT_PHOTO_THUMBNAIL_PENDING.get(fileId) === filePromise) {
+                            REPORT_PHOTO_THUMBNAIL_PENDING.delete(fileId);
+                        }
+                    });
+                    REPORT_PHOTO_THUMBNAIL_PENDING.set(fileId, filePromise);
+                });
             }
 
-            if (!result.success || !Array.isArray(result.images)) {
-                throw new Error(result.error || 'GAS thumbnail batch tidak mengembalikan images');
+            const settled = await Promise.allSettled(requestedIds.map(fileId => {
+                if (REPORT_PHOTO_THUMBNAIL_CACHE.has(fileId)) {
+                    return Promise.resolve(REPORT_PHOTO_THUMBNAIL_CACHE.get(fileId));
+                }
+                return REPORT_PHOTO_THUMBNAIL_PENDING.get(fileId) || Promise.reject(
+                    new Error(`Request thumbnail ${fileId} tidak tersedia`)
+                );
+            }));
+            const loaded = requestedIds.filter(fileId => REPORT_PHOTO_THUMBNAIL_CACHE.has(fileId)).length;
+            const failed = settled.filter(result => result.status === 'rejected').length;
+
+            if (loaded === 0 && failed > 0) {
+                const firstFailure = settled.find(result => result.status === 'rejected');
+                throw firstFailure?.reason || new Error('Semua thumbnail batch gagal dimuat');
             }
 
-            let loaded = 0;
-            result.images.forEach(image => {
-                if (!image?.fileId || !image.success) return;
-                if (!String(image.dataUrl || '').startsWith('data:image/')) return;
-                REPORT_PHOTO_THUMBNAIL_CACHE.set(image.fileId, image.dataUrl);
-                loaded += 1;
-            });
-
-            return { ok: true, loaded };
+            return { ok: failed === 0, loaded, failed };
         }
 
         // Dipakai oleh renderer PDF agar foto Drive tidak masuk sebagai URL
@@ -2576,6 +2627,7 @@ async function restoreOfflineDraft(options = {}) {
         window.__LIAN_REPORT_PHOTO_THUMBNAIL_FETCHER_V1 = fetchReportPhotoThumbnailDataUrl;
         window.__LIAN_REPORT_PHOTO_THUMBNAIL_BATCH_FETCHER_V1 = fetchReportPhotoThumbnailBatchDataUrls;
         window.__LIAN_REPORT_PHOTO_THUMBNAIL_CACHE_V1 = REPORT_PHOTO_THUMBNAIL_CACHE;
+        window.__LIAN_REPORT_PHOTO_THUMBNAIL_WARMER_V1 = warmReportPhotoThumbnailCache;
         window.__LIAN_REPORT_PHOTO_FAST_FETCHER_V1 = fileId => fetchReportPhotoDataUrl(fileId, {
             timeoutMs: 8000,
             maxAttempts: 1
@@ -2590,6 +2642,20 @@ async function restoreOfflineDraft(options = {}) {
                 chunks.push(items.slice(i, i + size));
             }
             return chunks;
+        }
+
+        async function warmReportPhotoThumbnailCache(fileIds = []) {
+            const ids = [...new Set((fileIds || []).filter(Boolean))]
+                .filter(fileId => !REPORT_PHOTO_THUMBNAIL_CACHE.has(fileId));
+            const chunks = chunkArray(ids, REPORT_PHOTO_BATCH_SIZE);
+            let loaded = 0;
+
+            await runWithConcurrency(chunks, REPORT_PHOTO_BATCH_CONCURRENCY, async chunk => {
+                const result = await fetchReportPhotoThumbnailBatchDataUrls(chunk);
+                loaded += Number(result?.loaded || 0);
+            });
+
+            return { ok: true, loaded, total: ids.length };
         }
 
         async function fetchReportPhotoBatchDataUrls(fileIds = []) {
@@ -2751,6 +2817,26 @@ async function restoreOfflineDraft(options = {}) {
                 if (fallback) fallback.style.display = 'none';
                 card?.setAttribute('data-photo-ready', 'thumbnail');
             });
+
+            // Isi cache base64 di background saat user membaca preview. Export
+            // akan menunggu request yang sama bila tombol ditekan lebih cepat.
+            const fileIds = [...new Set(images
+                .map(img => img.dataset.reportDriveFileId)
+                .filter(Boolean))];
+            const startThumbnailWarmup = () => {
+                warmReportPhotoThumbnailCache(fileIds)
+                    .then(() => {
+                        try { window.LianReportPdf?.refreshPhotoReadiness?.(); } catch (_) {}
+                    })
+                    .catch(err => {
+                        console.warn('Pemanasan cache thumbnail report belum selesai:', err?.message || err);
+                    });
+            };
+            if (typeof window.requestIdleCallback === 'function') {
+                window.requestIdleCallback(startThumbnailWarmup, { timeout: 700 });
+            } else {
+                setTimeout(startThumbnailWarmup, 250);
+            }
 
             bindReportPhotoPreviewEvents();
             bindReportPhotoRetryEvents();
@@ -4685,9 +4771,9 @@ async function restoreOfflineDraft(options = {}) {
 
             const pointLegend = `
                 <div class="report-point-legend" style="display:flex; flex-wrap:wrap; justify-content:center; gap:12px; font-size:12px; font-weight:850; margin:10px 0 16px; color:#0f172a;">
-                    <span><span style="display:inline-block;width:13px;height:13px;border-radius:999px;background:#079455;vertical-align:-2px;margin-right:5px;"></span>OK</span>
-                    <span><span style="display:inline-block;width:13px;height:13px;border-radius:999px;background:#f59e0b;vertical-align:-2px;margin-right:5px;"></span>Perlu diperhatikan</span>
-                    <span><span style="display:inline-block;width:13px;height:13px;border-radius:999px;background:#ef4444;vertical-align:-2px;margin-right:5px;"></span>Perlu perbaikan</span>
+                    <span><span class="report-legend-dot" data-report-color="#079455" style="display:inline-block;width:13px;height:13px;border-radius:999px;background:#079455;vertical-align:-2px;margin-right:5px;"></span>OK</span>
+                    <span><span class="report-legend-dot" data-report-color="#f59e0b" style="display:inline-block;width:13px;height:13px;border-radius:999px;background:#f59e0b;vertical-align:-2px;margin-right:5px;"></span>Perlu diperhatikan</span>
+                    <span><span class="report-legend-dot" data-report-color="#ef4444" style="display:inline-block;width:13px;height:13px;border-radius:999px;background:#ef4444;vertical-align:-2px;margin-right:5px;"></span>Perlu perbaikan</span>
                 </div>`;
 
             const inspectionPointsHtml = Array.from(grouped.entries()).map(([categoryName, rows]) => {
@@ -4707,7 +4793,7 @@ async function restoreOfflineDraft(options = {}) {
                                         : '';
                                     return `<div class="report-point-row" style="display:grid; grid-template-columns:minmax(0,1fr) 18px; gap:8px; align-items:center; min-height:24px; break-inside:avoid;">
                                         <div style="font-size:12.2px; line-height:1.3; color:#111827; min-width:0; overflow-wrap:anywhere;"><span style="font-weight:900;">${escapeHtml(row.item.name)}</span>${inlineInfo}</div>
-                                        <span title="${escapeAttr(s.label)}" style="width:14px;height:14px;border-radius:999px;background:${s.dot};display:inline-block;justify-self:end;box-shadow:0 0 0 2px #fff,0 0 0 3px ${s.dot}33;"></span>
+                                        <span class="report-status-dot" data-report-color="${s.dot}" title="${escapeAttr(s.label)}" style="width:14px;height:14px;border-radius:999px;background:${s.dot};display:inline-block;justify-self:end;box-shadow:0 0 0 2px #fff,0 0 0 3px ${s.dot}33;"></span>
                                     </div>`;
                                 }).join('')}
                             </div>
@@ -7522,6 +7608,7 @@ console.log('✅ inspection.js v30 batch photo report loaded');
 
     const TAG = '[score v62]';
     const CACHE = window.__LIAN_SCORE_CACHE_V62 || (window.__LIAN_SCORE_CACHE_V62 = new Map());
+    let historyScoreEnhancePromise = null;
 
     function escV62(value) {
         if (typeof escapeHtml === 'function') return escapeHtml(value);
@@ -7797,6 +7884,15 @@ console.log('✅ inspection.js v30 batch photo report loaded');
         const grade = String(scoreResult.grade || gradeFromScoreV62(score)).toUpperCase();
         const color = gradeColorV62(grade);
 
+        const inspectionId = card.dataset.historyInspectionId;
+        const row = (typeof allInspections !== 'undefined' ? (allInspections || []) : [])
+            .find(item => String(item.id || item.inspection_id || item.inspectionId || '') === String(inspectionId || ''));
+        if (row) {
+            row.value = score;
+            row._value = score;
+            row._grade = grade;
+        }
+
         card.style.borderColor = color;
 
         const scoreNode = card.querySelector('p.text-lg.font-black');
@@ -7824,23 +7920,52 @@ console.log('✅ inspection.js v30 batch photo report loaded');
         }
     }
 
-    async function enhanceHistoryScoresV62() {
-        const cards = Array.from(document.querySelectorAll('[data-history-inspection-id]'));
-        if (!cards.length) return;
+    function applyCachedScoresToRowsV62() {
+        const rows = typeof allInspections !== 'undefined' ? (allInspections || []) : [];
+        rows.forEach(row => {
+            const id = row?.id || row?.inspection_id || row?.inspectionId;
+            if (!id) return;
+            const scoreResult = CACHE.get(`score_v62_${id}`);
+            if (!scoreResult) return;
+            const score = Math.round(Number(scoreResult.finalScore || 0));
+            row.value = score;
+            row._value = score;
+            row._grade = String(scoreResult.grade || gradeFromScoreV62(score)).toUpperCase();
+        });
+    }
 
-        for (const card of cards) {
-            const id = card.dataset.historyInspectionId;
-            if (!id) continue;
-            setHistoryCardLoadingV62(card);
-            try {
-                const row = (typeof allInspections !== 'undefined' ? (allInspections || []) : [])
-                    .find(item => String(item.id || item.inspection_id || item.inspectionId || '') === String(id));
-                const scoreResult = await getScoreForInspectionV62(row || { id, inspectionId: id });
-                updateHistoryCardScoreV62(card, scoreResult);
-            } catch (err) {
-                console.warn(TAG, 'enhance history gagal:', id, err?.message || err);
+    function enhanceHistoryScoresV62() {
+        if (historyScoreEnhancePromise) return historyScoreEnhancePromise;
+
+        historyScoreEnhancePromise = (async () => {
+            const cards = Array.from(document.querySelectorAll('[data-history-inspection-id]'));
+            if (!cards.length) return;
+
+            for (const card of cards) {
+                const id = card.dataset.historyInspectionId;
+                if (!id) continue;
+
+                const cachedScore = CACHE.get(`score_v62_${id}`);
+                if (cachedScore) {
+                    updateHistoryCardScoreV62(card, cachedScore);
+                    continue;
+                }
+
+                setHistoryCardLoadingV62(card);
+                try {
+                    const row = (typeof allInspections !== 'undefined' ? (allInspections || []) : [])
+                        .find(item => String(item.id || item.inspection_id || item.inspectionId || '') === String(id));
+                    const scoreResult = await getScoreForInspectionV62(row || { id, inspectionId: id });
+                    updateHistoryCardScoreV62(card, scoreResult);
+                } catch (err) {
+                    console.warn(TAG, 'enhance history gagal:', id, err?.message || err);
+                }
             }
-        }
+        })().finally(() => {
+            historyScoreEnhancePromise = null;
+        });
+
+        return historyScoreEnhancePromise;
     }
 
     function updateReportStatusAkhirV62(scoreResult = {}) {
@@ -7896,9 +8021,9 @@ console.log('✅ inspection.js v30 batch photo report loaded');
     try {
         const previousRenderInspectionHistory = renderInspectionHistory;
         renderInspectionHistory = function () {
+            applyCachedScoresToRowsV62();
             const result = previousRenderInspectionHistory.apply(this, arguments);
             setTimeout(enhanceHistoryScoresV62, 80);
-            setTimeout(enhanceHistoryScoresV62, 700);
             return result;
         };
     } catch (err) {
@@ -7930,8 +8055,8 @@ console.log('✅ inspection.js v30 batch photo report loaded');
 (function () {
     const TAG = '[pdf connector v69]';
     const PDF_SCRIPT_ID = 'lian-report-pdf-v69-script';
-    const PDF_SCRIPT_SRC = 'js/report-pdf.js?v=20260930-18';
-    const EXPECTED_PDF_VERSION = 'v113-portrait-photos';
+    const PDF_SCRIPT_SRC = 'js/report-pdf.js?v=20261018-23';
+    const EXPECTED_PDF_VERSION = 'v116-fast-photo-pipeline';
 
     function loadReportPdfModuleV69() {
         return new Promise((resolve, reject) => {
@@ -8931,6 +9056,16 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
             .replace(/'/g, '&#039;');
     }
 
+    function normalizeInspectorNoteLineEndingsV125(value) {
+        return String(value ?? '').replace(/\r\n?/g, '\n');
+    }
+
+    function resizeInspectorNoteTextareaV125(textarea) {
+        if (!textarea) return;
+        textarea.style.height = 'auto';
+        textarea.style.height = `${Math.max(76, textarea.scrollHeight)}px`;
+    }
+
     function getInspectionIdV125(inspection = {}) {
         return inspection?.inspectionId ||
             inspection?.inspection_id ||
@@ -9067,7 +9202,9 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
     function buildInspectorNoteHtmlV125(inspection = {}) {
         const inspectionId = getInspectionIdV125(inspection);
         const existingValue = document.getElementById('lianInspectorFinalNoteV125')?.value;
-        const note = existingValue !== undefined ? existingValue : getInspectorNoteValueV125(inspection);
+        const note = normalizeInspectorNoteLineEndingsV125(
+            existingValue !== undefined ? existingValue : getInspectorNoteValueV125(inspection)
+        );
 
         return `
             <div id="lianInspectorNoteBoxV125" style="margin-top:13px; background:#ffffff; border:1.5px solid #dbeafe; border-radius:16px; padding:12px; break-inside:avoid; page-break-inside:avoid;">
@@ -9078,7 +9215,7 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
                     id="lianInspectorFinalNoteV125"
                     data-inspection-id="${escapeV125(inspectionId)}"
                     placeholder="Tulis catatan akhir inspector di sini..."
-                    style="width:100%; min-height:76px; resize:vertical; border:1px solid #cbd5e1; border-radius:12px; padding:10px 11px; outline:none; font-size:12px; line-height:1.45; font-weight:650; color:#0f172a; background:#f8fafc; box-sizing:border-box;"
+                    style="width:100%; min-height:76px; height:auto; resize:vertical; overflow-y:hidden; white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; border:1px solid #cbd5e1; border-radius:12px; padding:10px 11px; outline:none; font-size:12px; line-height:1.45; font-weight:650; color:#0f172a; background:#f8fafc; box-sizing:border-box;"
                 >${escapeV125(note)}</textarea>
                 <div id="lianInspectorNoteSaveStatusV125" style="margin-top:6px; font-size:10.5px; font-weight:800; color:#64748b; min-height:14px;"></div>
             </div>
@@ -9090,16 +9227,26 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
         if (!textarea || textarea.dataset.boundV125 === 'true') return;
 
         textarea.dataset.boundV125 = 'true';
+        resizeInspectorNoteTextareaV125(textarea);
+        requestAnimationFrame(() => resizeInspectorNoteTextareaV125(textarea));
+
+        textarea.addEventListener('keydown', event => {
+            if (event.key === 'Enter') event.stopPropagation();
+        });
+
         textarea.addEventListener('input', () => {
             const inspectionId = textarea.dataset.inspectionId || '';
-            scheduleInspectorNoteSaveV125(inspectionId, textarea.value || '');
+            const note = normalizeInspectorNoteLineEndingsV125(textarea.value);
+            resizeInspectorNoteTextareaV125(textarea);
+            scheduleInspectorNoteSaveV125(inspectionId, note);
         });
 
         textarea.addEventListener('blur', async () => {
             const inspectionId = textarea.dataset.inspectionId || '';
             if (!inspectionId) return;
             try {
-                const synced = await saveInspectorNoteToSupabaseV125(inspectionId, textarea.value || '');
+                const note = normalizeInspectorNoteLineEndingsV125(textarea.value);
+                const synced = await saveInspectorNoteToSupabaseV125(inspectionId, note);
                 setInspectorNoteSaveStatusV125(
                     synced ? 'Catatan tersimpan' : 'Catatan tersimpan lokal',
                     synced ? '#16a34a' : '#d97706'
@@ -9944,4 +10091,69 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
     };
 
     console.log('✅ inspection.js v130 history search loaded');
+})();
+
+
+// ================= V131: STABLE HISTORY VIEW =================
+// Pertahankan kartu riwayat yang sudah dirender ketika user hanya berpindah halaman.
+// Render penuh tetap dilakukan saat sumber data, user, atau isi penting laporan berubah.
+(function installStableHistoryViewV131() {
+    if (window.__LIAN_V131_STABLE_HISTORY_INSTALLED) return;
+    window.__LIAN_V131_STABLE_HISTORY_INSTALLED = true;
+
+    const previousRenderInspectionHistory = typeof renderInspectionHistory === 'function'
+        ? renderInspectionHistory
+        : null;
+    if (!previousRenderInspectionHistory) return;
+
+    let lastSourceReference = null;
+    let lastSignature = '';
+    let lastUserKey = '';
+
+    function getHistorySourceSignatureV131() {
+        const rows = typeof allInspections !== 'undefined' ? (allInspections || []) : [];
+        return rows.map(row => [
+            row?.id || row?.inspection_id || row?.inspectionId || '',
+            row?.vehicle_plate || row?.vehiclePlate || '',
+            row?.customer_name || row?.customerName || '',
+            row?.created_at || row?.inspectionDate || row?.createdAt || '',
+            JSON.stringify(row?.category_scores || {})
+        ].join('|')).join('~');
+    }
+
+    function getHistoryUserKeyV131() {
+        return String(currentUser?.id || currentUser?.username || '') + ':' + String(currentUser?.role || '');
+    }
+
+    renderInspectionHistory = function renderInspectionHistoryV131() {
+        const list = document.getElementById('inspectionHistoryList');
+        const rows = typeof allInspections !== 'undefined' ? (allInspections || []) : [];
+        const signature = getHistorySourceSignatureV131();
+        const userKey = getHistoryUserKeyV131();
+        const existingCards = list?.querySelectorAll('[data-history-inspection-id]').length || 0;
+        const sourceUnchanged = rows === lastSourceReference
+            && signature === lastSignature
+            && userKey === lastUserKey;
+
+        if (list && existingCards > 0 && sourceUnchanged) {
+            if (typeof updateHistoryHeaderLabel === 'function') updateHistoryHeaderLabel();
+            if (window.LianHistorySearchV130?.render) window.LianHistorySearchV130.render();
+            return existingCards;
+        }
+
+        const result = previousRenderInspectionHistory.apply(this, arguments);
+        lastSourceReference = rows;
+        lastSignature = signature;
+        lastUserKey = userKey;
+        return result;
+    };
+
+    window.LianStableHistoryV131 = {
+        invalidate() {
+            lastSourceReference = null;
+            lastSignature = '';
+        }
+    };
+
+    console.log('✅ inspection.js v131 stable history loaded');
 })();
