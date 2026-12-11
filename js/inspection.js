@@ -812,12 +812,54 @@ function canCurrentUserSeeInspection(rawInspection) {
     );
 }
 
+const INSPECTION_HISTORY_PAGE_SIZE = 30;
+let inspectionHistoryPage = null;
+let inspectionHistoryTotal = null;
+
+async function fetchInspectionHistory({ offset = 0, query = '', start = '', end = '', user = currentUser } = {}) {
+    let request = supabaseClient.from('inspections').select('*', { count: 'exact' });
+    if (user && normalizeComparableText(user.role) !== 'admin') {
+        const owners = [...new Set([user.username || user.name || user.id, user.id].filter(Boolean))];
+        if (!owners.length) return { rows: [], count: 0, offset };
+        request = request.or(owners.map(owner => {
+            const literal = JSON.stringify(String(owner).replace(/[%_*]/g, character => '\\' + character));
+            return 'inspector.ilike.' + literal;
+        }).join(','));
+    }
+    const fields = ['vehicle_plate', 'vehicle_type', 'vehicle_color', 'vehicle_transmission',
+        'vehicle_fuel', 'customer_name', 'customer_phone', 'inspector', 'inspector_note'];
+    const terms = query.match(/\p{L}+|\p{N}+/gu) || [];
+    for (const term of terms) {
+        const conditions = fields.map(field => field + '.ilike.*' + term + '*');
+        if (/^\d{1,9}$/.test(term)) {
+            conditions.push('vehicle_year.eq.' + term, 'vehicle_mileage.eq.' + term);
+        }
+        request = request.or(conditions.join(','));
+    }
+    if (start) request = request.gte('created_at', start + 'T00:00:00');
+    if (end) request = request.lte('created_at', end + 'T23:59:59.999999');
+
+    const { data, error, count } = await request
+        .order('created_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: false })
+        .range(offset, offset + INSPECTION_HISTORY_PAGE_SIZE - 1);
+
+    if (error) throw error;
+    return { rows: data, count, offset };
+}
+
+function setInspectionHistoryPage(page, key = '') {
+    inspectionHistoryPage = { ...page, key };
+    allInspections = page.rows.map(row => ({ ...row, __backendId: row.id }));
+    sheetInspections = page.rows;
+}
+
 function getVisibleHistoryInspections() {
     return (allInspections || [])
         .map(normalizeInspectionForReport)
         .filter(i => i && (i.vehiclePlate || i.vehicleType) && i.inspectionDate)
         .filter(canCurrentUserSeeInspection)
-        .sort((a, b) => new Date(a.inspectionDate || 0).getTime() - new Date(b.inspectionDate || 0).getTime());
+        .sort((a, b) => new Date(b.inspectionDate || 0).getTime() - new Date(a.inspectionDate || 0).getTime());
 }
 
 function updateHistoryHeaderLabel() {
@@ -972,7 +1014,7 @@ function clearEditingInspectionMode() {
     editingSourceDraftId = null;
 }
 
-async function fetchInspectionDetailsForReport(inspectionId) {
+async function fetchInspectionDetailsForReport(inspectionId, { throwOnError = false } = {}) {
     if (!inspectionId || typeof supabaseClient === 'undefined' || !supabaseClient) return [];
     try {
         const { data, error } = await supabaseClient
@@ -982,6 +1024,7 @@ async function fetchInspectionDetailsForReport(inspectionId) {
         if (error) throw error;
         return data || [];
     } catch (err) {
+        if (throwOnError) throw err;
         console.warn('⚠️ Gagal load inspection_details untuk report:', err);
         return [];
     }
@@ -4402,7 +4445,7 @@ async function restoreOfflineDraft(options = {}) {
     }
 
     // 🔥 RENDER DATA NORMAL
-    validInspections.slice().reverse().forEach(inspection => {
+    validInspections.forEach(inspection => {
         const inspDate = new Date(inspection.inspectionDate);
         const formattedDate = inspDate.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
         const formattedTime = inspDate.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
@@ -5611,14 +5654,8 @@ console.log('✅ inspection.js v30 batch photo report loaded');
 
         try {
             if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-                const { data, error } = await supabaseClient
-                    .from('inspections')
-                    .select('*')
-                    .order('created_at', { ascending: false });
-                if (!error && Array.isArray(data)) {
-                    allInspections = data;
-                    if (typeof sheetInspections !== 'undefined') sheetInspections = data;
-                }
+                setInspectionHistoryPage(await fetchInspectionHistory());
+                renderInspectionHistory();
             }
         } catch (err) {
             console.warn('⚠️ Refresh history manual gagal:', err?.message || err);
@@ -6738,7 +6775,7 @@ console.log('✅ inspection.js v30 batch photo report loaded');
                 return;
             }
 
-            valid.slice().reverse().forEach(row => {
+            valid.forEach(row => {
                 const id = row.inspectionId || row.id;
                 const d = new Date(row.inspectionDate || row.created_at || Date.now());
                 const formattedDate = d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
@@ -7608,7 +7645,7 @@ console.log('✅ inspection.js v30 batch photo report loaded');
 
     const TAG = '[score v62]';
     const CACHE = window.__LIAN_SCORE_CACHE_V62 || (window.__LIAN_SCORE_CACHE_V62 = new Map());
-    let historyScoreEnhancePromise = null;
+    const scoreRequests = new WeakSet();
 
     function escV62(value) {
         if (typeof escapeHtml === 'function') return escapeHtml(value);
@@ -7800,15 +7837,7 @@ console.log('✅ inspection.js v30 batch photo report loaded');
         const cacheKey = `details_v62_${inspectionId}`;
         if (CACHE.has(cacheKey)) return CACHE.get(cacheKey);
 
-        let details = [];
-        try {
-            if (typeof fetchInspectionDetailsForReport === 'function') {
-                details = await fetchInspectionDetailsForReport(inspectionId);
-            }
-        } catch (err) {
-            console.warn(TAG, 'fetchInspectionDetailsForReport gagal:', err?.message || err);
-        }
-
+        const details = await fetchInspectionDetailsForReport(inspectionId, { throwOnError: true });
         CACHE.set(cacheKey, details || []);
         return details || [];
     }
@@ -7827,7 +7856,7 @@ console.log('✅ inspection.js v30 batch photo report loaded');
         const input = buildScoreInputFromDetailsV62(details, { ...normalized, ...inspection });
 
         let scoreResult = null;
-        if (window.LianInspectionScore && typeof window.LianInspectionScore.evaluateInspection === 'function') {
+        if (details.length && window.LianInspectionScore && typeof window.LianInspectionScore.evaluateInspection === 'function') {
             scoreResult = window.LianInspectionScore.evaluateInspection(input);
         }
 
@@ -7934,38 +7963,35 @@ console.log('✅ inspection.js v30 batch photo report loaded');
         });
     }
 
-    function enhanceHistoryScoresV62() {
-        if (historyScoreEnhancePromise) return historyScoreEnhancePromise;
+    async function enhanceHistoryScoresV62() {
+        const cards = document.querySelectorAll('#inspectionHistoryList [data-history-inspection-id]:not(.hidden)');
+        await Promise.allSettled(Array.from(cards, async card => {
+            const id = card.dataset.historyInspectionId;
+            if (!id || scoreRequests.has(card)) return;
 
-        historyScoreEnhancePromise = (async () => {
-            const cards = Array.from(document.querySelectorAll('[data-history-inspection-id]'));
-            if (!cards.length) return;
-
-            for (const card of cards) {
-                const id = card.dataset.historyInspectionId;
-                if (!id) continue;
-
-                const cachedScore = CACHE.get(`score_v62_${id}`);
-                if (cachedScore) {
-                    updateHistoryCardScoreV62(card, cachedScore);
-                    continue;
-                }
-
-                setHistoryCardLoadingV62(card);
-                try {
-                    const row = (typeof allInspections !== 'undefined' ? (allInspections || []) : [])
-                        .find(item => String(item.id || item.inspection_id || item.inspectionId || '') === String(id));
-                    const scoreResult = await getScoreForInspectionV62(row || { id, inspectionId: id });
-                    updateHistoryCardScoreV62(card, scoreResult);
-                } catch (err) {
-                    console.warn(TAG, 'enhance history gagal:', id, err?.message || err);
-                }
+            const cachedScore = CACHE.get(`score_v62_${id}`);
+            if (cachedScore) {
+                updateHistoryCardScoreV62(card, cachedScore);
+                return;
             }
-        })().finally(() => {
-            historyScoreEnhancePromise = null;
-        });
 
-        return historyScoreEnhancePromise;
+            scoreRequests.add(card);
+            setHistoryCardLoadingV62(card);
+            try {
+                const row = allInspections.find(item => String(item.id || item.inspection_id || item.inspectionId) === id);
+                const scoreResult = await getScoreForInspectionV62(row || { id, inspectionId: id });
+                if (card.isConnected) updateHistoryCardScoreV62(card, scoreResult);
+            } catch (error) {
+                const scoreNode = card.querySelector('p.text-lg.font-black');
+                if (scoreNode?.textContent === '...') {
+                    scoreNode.textContent = '—';
+                    if (scoreNode.nextElementSibling) scoreNode.nextElementSibling.textContent = 'Nilai belum tersedia';
+                }
+                console.warn(TAG, 'Gagal memuat nilai riwayat:', id, error);
+            } finally {
+                scoreRequests.delete(card);
+            }
+        }));
     }
 
     function updateReportStatusAkhirV62(scoreResult = {}) {
@@ -9360,19 +9386,13 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
     window.__LIAN_V130_HISTORY_SEARCH_INSTALLED = true;
 
     const TAG = '[v130-history-search]';
-    const DETAIL_PAGE_SIZE = 1000;
     const MIN_QUERY_CHARS = 2;
-    const MIN_DETAIL_QUERY_CHARS = 3;
     const SEARCH_DEBOUNCE_MS = 420;
-    const DETAIL_DEBOUNCE_MS = 1100;
+    let pageRequest = 0;
+    let pendingPage = null;
     const state = window.__LIAN_HISTORY_SEARCH_V130 || (window.__LIAN_HISTORY_SEARCH_V130 = {
         query: '',
         timer: null,
-        detailTimer: null,
-        detailsLoaded: false,
-        detailsUnavailable: false,
-        detailsLoading: null,
-        detailsByInspectionId: new Map(),
         dateStart: '',
         dateEnd: '',
         calendarOpen: false,
@@ -9402,28 +9422,6 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
             .trim();
     }
 
-    function digitsOnlyV130(value) {
-        return String(value ?? '').replace(/\D+/g, '');
-    }
-
-    function hasLettersAndDigitsV130(value) {
-        return /[a-z]/i.test(value) && /\d/.test(value);
-    }
-
-    function getInspectionIdV130(row = {}) {
-        return String(row.inspectionId || row.inspection_id || row.id || '').trim();
-    }
-
-    function getVisibleRowsV130() {
-        const rows = typeof getVisibleHistoryInspections === 'function'
-            ? getVisibleHistoryInspections()
-            : (allInspections || []);
-
-        return (rows || [])
-            .map(row => typeof normalizeInspectionForReport === 'function' ? normalizeInspectionForReport(row) : row)
-            .filter(row => row && getInspectionIdV130(row));
-    }
-
     function padDatePartV130(value) {
         return String(value).padStart(2, '0');
     }
@@ -9438,35 +9436,6 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
         if (!match) return null;
         const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
         return Number.isFinite(date.getTime()) ? date : null;
-    }
-
-    function toLocalDateV130(value) {
-        if (!value) return null;
-        if (value instanceof Date) {
-            return Number.isFinite(value.getTime())
-                ? new Date(value.getFullYear(), value.getMonth(), value.getDate())
-                : null;
-        }
-
-        const raw = String(value).trim();
-        const isoMatch = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-        if (isoMatch) {
-            return new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]));
-        }
-
-        const idMatch = raw.match(/^(\d{1,2})[\/\-. ](\d{1,2})[\/\-. ](\d{4})$/);
-        if (idMatch) {
-            return new Date(Number(idMatch[3]), Number(idMatch[2]) - 1, Number(idMatch[1]));
-        }
-
-        const parsed = new Date(raw);
-        return Number.isFinite(parsed.getTime())
-            ? new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate())
-            : null;
-    }
-
-    function toDateKeyV130(value) {
-        return dateKeyFromDateV130(toLocalDateV130(value));
     }
 
     function monthKeyFromDateV130(date) {
@@ -9527,98 +9496,6 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
         }
 
         return `${formatDateLabelV130(start)} - ${formatDateLabelV130(end)}`;
-    }
-
-    function getRowDateKeyV130(row = {}) {
-        return toDateKeyV130(row.inspectionDate || row.inspection_date || row.created_at || row.createdAt || row._inspectionDate);
-    }
-
-    function rowMatchesDateRangeV130(row = {}) {
-        if (!hasDateFilterV130()) return true;
-        const dateKey = getRowDateKeyV130(row);
-        if (!dateKey) return false;
-        const [start, end] = getDateRangeBoundsV130();
-        if (start && dateKey < start) return false;
-        if (end && dateKey > end) return false;
-        return true;
-    }
-
-    function buildDetailTextV130(inspectionId) {
-        const details = state.detailsByInspectionId.get(String(inspectionId || '')) || [];
-        return details.map(detail => [
-            detail.item_name,
-            detail.itemName,
-            detail.status,
-            detail.note
-        ].filter(Boolean).join(' ')).join(' ');
-    }
-
-    function buildRowSearchTextV130(row = {}) {
-        const id = getInspectionIdV130(row);
-        const score = row.value ?? row.score ?? row._value ?? '';
-        const statusWords = Number(score) >= 80
-            ? 'baik aman good'
-            : Number(score) >= 50
-                ? 'layak catatan sedang warning'
-                : 'perlu perbaikan rusak bad';
-
-        const baseParts = [
-            row.vehiclePlate,
-            row.vehicle_plate,
-            row.vehicleType,
-            row.vehicle_type,
-            row.vehicleYear,
-            row.vehicle_year,
-            row.vehicleColor,
-            row.vehicle_color,
-            row.vehicleTransmission,
-            row.vehicle_transmission,
-            row.vehicleFuel,
-            row.vehicle_fuel,
-            row.vehicleMileage,
-            row.vehicle_mileage,
-            row.customerName,
-            row.customer_name,
-            row.customerPhone,
-            row.customer_phone,
-            row.inspectorUsername,
-            row.inspector,
-            row.inspectorName,
-            row.inspector_note,
-            row.inspectorNote,
-            score,
-            row.status,
-            statusWords,
-            buildDetailTextV130(id)
-        ];
-
-        return baseParts.filter(value => value !== null && value !== undefined && value !== '').join(' ');
-    }
-
-    function rowMatchesQueryV130(row, query) {
-        const cleanQuery = normalizeV130(query);
-        if (!cleanQuery) return true;
-
-        const haystack = normalizeV130(buildRowSearchTextV130(row));
-        const compactHaystack = haystack.replace(/[\s\-./]+/g, '');
-        const digitHaystack = digitsOnlyV130(haystack);
-        const compactQuery = cleanQuery.replace(/[\s\-./]+/g, '');
-        const digitQuery = digitsOnlyV130(cleanQuery);
-        const mixedPlateLikeQuery = hasLettersAndDigitsV130(cleanQuery);
-
-        if (mixedPlateLikeQuery) {
-            return Boolean(compactQuery && compactHaystack.includes(compactQuery));
-        }
-
-        if (compactQuery && compactHaystack.includes(compactQuery)) return true;
-        if (!/[a-z]/i.test(cleanQuery) && digitQuery && digitQuery.length >= 3 && digitHaystack.includes(digitQuery)) return true;
-
-        return cleanQuery.split(/\s+/).filter(Boolean).every(token => {
-            const tokenDigits = digitsOnlyV130(token);
-            return haystack.includes(token) ||
-                compactHaystack.includes(token.replace(/[\s\-./]+/g, '')) ||
-                (tokenDigits && digitHaystack.includes(tokenDigits));
-        });
     }
 
     function setHistorySearchStatusV130(text, tone = 'muted') {
@@ -9890,61 +9767,6 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
         return panel;
     }
 
-    function rebuildDetailMapV130(rows = []) {
-        state.detailsByInspectionId = new Map();
-        rows.forEach(detail => {
-            const id = String(detail.inspection_id || detail.inspectionId || '').trim();
-            if (!id) return;
-            if (!state.detailsByInspectionId.has(id)) state.detailsByInspectionId.set(id, []);
-            state.detailsByInspectionId.get(id).push(detail);
-        });
-    }
-
-    async function ensureHistorySearchDetailsLoadedV130() {
-        if (state.detailsLoaded) return true;
-        if (state.detailsLoading) return state.detailsLoading;
-
-        state.detailsLoading = (async () => {
-            try {
-                if (Array.isArray(sheetInspectionDetails) && sheetInspectionDetails.length > 0) {
-                    rebuildDetailMapV130(sheetInspectionDetails);
-                    state.detailsLoaded = true;
-                    state.detailsUnavailable = false;
-                    return true;
-                }
-
-                if (typeof supabaseClient === 'undefined' || !supabaseClient) return false;
-
-                const rows = [];
-                for (let from = 0; ; from += DETAIL_PAGE_SIZE) {
-                    const to = from + DETAIL_PAGE_SIZE - 1;
-                    const { data, error } = await supabaseClient
-                        .from('inspection_details')
-                        .select('inspection_id,item_name,status,note,created_at')
-                        .range(from, to);
-
-                    if (error) throw error;
-                    rows.push(...(data || []));
-                    if (!data || data.length < DETAIL_PAGE_SIZE) break;
-                }
-
-                sheetInspectionDetails = rows;
-                rebuildDetailMapV130(rows);
-                state.detailsLoaded = true;
-                state.detailsUnavailable = false;
-                return true;
-            } catch (err) {
-                console.warn(TAG, 'gagal memuat detail pencarian:', err?.message || err);
-                state.detailsUnavailable = true;
-                return false;
-            } finally {
-                state.detailsLoading = null;
-            }
-        })();
-
-        return state.detailsLoading;
-    }
-
     document.addEventListener('click', event => {
         if (!state.calendarOpen) return;
         const panel = document.getElementById('historySearchPanelV130');
@@ -9953,106 +9775,79 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
         renderDateCalendarV130();
     });
 
-    function applyHistorySearchFilterV130() {
+    function showHistoryPageControls(list, page) {
+        let controls = document.getElementById('inspectionHistoryPagination');
+        if (!controls) {
+            controls = document.createElement('nav');
+            controls.id = 'inspectionHistoryPagination';
+            controls.setAttribute('aria-label', 'Halaman riwayat');
+            controls.className = 'mt-4 flex items-center justify-center gap-3';
+            list.after(controls);
+        }
+        controls.replaceChildren();
+        if (!page) return;
+        for (const [label, offset, disabled] of [
+            ['Sebelumnya', page.offset - INSPECTION_HISTORY_PAGE_SIZE, page.offset === 0],
+            ['Berikutnya', page.offset + INSPECTION_HISTORY_PAGE_SIZE, page.offset + page.rows.length >= page.count]
+        ]) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = label;
+            button.disabled = disabled;
+            button.className = 'rounded-lg bg-blue-700 px-4 py-2 text-sm font-bold text-white disabled:opacity-40';
+            button.onclick = () => applyHistorySearchFilterV130(offset);
+            controls.append(button);
+        }
+    }
+
+    async function applyHistorySearchFilterV130(offset) {
         const panel = ensureHistorySearchUiV130();
         const list = document.getElementById('inspectionHistoryList');
-        if (!panel || !list) return;
+        if (!panel || !list || !currentUser || document.getElementById('historyView')?.classList.contains('hidden')) return;
 
-        list.querySelector('[data-history-search-empty-v130="true"]')?.remove();
-
-        const rawQuery = state.query || '';
-        const normalizedQuery = normalizeV130(rawQuery);
-        const isSearchActive = normalizedQuery.length >= MIN_QUERY_CHARS;
-        const query = isSearchActive ? rawQuery : '';
-        const hasDateFilter = hasDateFilterV130();
+        const user = currentUser;
         const input = document.getElementById('historySearchInputV130');
-        const clearBtn = document.getElementById('historySearchClearV130');
-        if (input && input.value !== rawQuery) input.value = rawQuery;
-        if (clearBtn) {
-            clearBtn.classList.toggle('hidden', !rawQuery);
-            clearBtn.classList.toggle('flex', Boolean(rawQuery));
-        }
+        if (input && input.value !== state.query) input.value = state.query;
         renderDateCalendarV130();
-
-        const cards = Array.from(list.querySelectorAll('[data-history-inspection-id]'));
-        const rowsById = new Map(getVisibleRowsV130().map(row => [getInspectionIdV130(row), row]));
-
-        let visibleCount = 0;
-        cards.forEach(card => {
-            const id = String(card.dataset.historyInspectionId || '').trim();
-            const row = rowsById.get(id);
-            const matches = row
-                ? (!query || rowMatchesQueryV130(row, query)) && (!hasDateFilter || rowMatchesDateRangeV130(row))
-                : (!query && !hasDateFilter);
-            card.classList.toggle('hidden', !matches);
-            if (matches) visibleCount += 1;
-        });
-
-        const total = cards.length;
-        if (!isSearchActive && state.detailTimer) {
-            clearTimeout(state.detailTimer);
-            state.detailTimer = null;
-        }
-
-        if (!rawQuery && !hasDateFilter) {
-            setHistorySearchStatusV130(total ? `${total} laporan ditampilkan` : 'Belum ada laporan', 'muted');
-            return;
-        }
-
-        if (!isSearchActive) {
-            if (hasDateFilter) {
-                if (visibleCount === 0) {
-                    setHistorySearchStatusV130('Tidak ada laporan di tanggal terpilih', 'empty');
-                    showHistorySearchEmptyV130(
-                        list,
-                        'Tidak ada laporan di rentang tanggal ini',
-                        'Ubah rentang tanggal atau reset tanggal.'
-                    );
-                } else {
-                    setHistorySearchStatusV130(
-                        rawQuery
-                            ? `${visibleCount} dari ${total} laporan pada tanggal terpilih; keyword mulai ${MIN_QUERY_CHARS} karakter`
-                            : `${visibleCount} dari ${total} laporan pada tanggal terpilih`,
-                        'muted'
-                    );
-                }
-                return;
+        const query = normalizeV130(state.query).length >= MIN_QUERY_CHARS ? state.query.trim() : '';
+        const [start, end] = hasDateFilterV130() ? getDateRangeBoundsV130() : ['', ''];
+        const key = JSON.stringify([currentUser.id, currentUser.role, getCurrentHistoryUserKey(), query, start, end]);
+        const page = inspectionHistoryPage;
+        const targetOffset = Number.isInteger(offset) ? Math.max(0, offset) : page?.key === key ? page.offset : 0;
+        if (page?.key === key && page.offset === targetOffset) {
+            if (pendingPage && pendingPage.key !== key) {
+                pageRequest++;
+                pendingPage = null;
             }
-            setHistorySearchStatusV130(`Ketik minimal ${MIN_QUERY_CHARS} karakter untuk mencari`, 'muted');
+            const count = list.querySelectorAll('[data-history-inspection-id]').length;
+            if (!count && (query || start)) {
+                list.replaceChildren();
+                showHistorySearchEmptyV130(list, 'Tidak ada laporan yang cocok', 'Coba kata kunci atau tanggal lain.');
+            }
+            setHistorySearchStatusV130(page.count
+                ? `Halaman ${Math.floor(page.offset / INSPECTION_HISTORY_PAGE_SIZE) + 1} dari ${Math.ceil(page.count / INSPECTION_HISTORY_PAGE_SIZE)} · ${page.count} laporan`
+                : 'Belum ada laporan');
+            showHistoryPageControls(list, page);
             return;
         }
 
-        if (!state.detailsLoaded && !state.detailsLoading && !state.detailsUnavailable && normalizedQuery.length >= MIN_DETAIL_QUERY_CHARS) {
-            setHistorySearchStatusV130(`${visibleCount} hasil dari data utama`, 'muted');
-            if (state.detailTimer) clearTimeout(state.detailTimer);
-            state.detailTimer = setTimeout(() => {
-                state.detailTimer = null;
-                if (!state.query || state.detailsLoaded || state.detailsLoading || state.detailsUnavailable) return;
-                setHistorySearchStatusV130(`${visibleCount} hasil sementara, memuat detail...`, 'loading');
-                ensureHistorySearchDetailsLoadedV130().then(() => {
-                    if (normalizeV130(state.query || '').length >= MIN_QUERY_CHARS || hasDateFilterV130()) {
-                        applyHistorySearchFilterV130();
-                    }
-                });
-            }, DETAIL_DEBOUNCE_MS);
-        } else if (state.detailsLoading) {
-            setHistorySearchStatusV130(`${visibleCount} hasil sementara, memuat detail...`, 'loading');
-        } else if (visibleCount === 0) {
-            setHistorySearchStatusV130(
-                state.detailsUnavailable ? 'Tidak ada hasil dari data utama' : 'Tidak ada laporan yang cocok',
-                'empty'
-            );
-            showHistorySearchEmptyV130(
-                list,
-                'Tidak ada laporan yang cocok',
-                hasDateFilter
-                    ? 'Coba kata kunci lain atau ubah filter tanggal.'
-                    : 'Coba kata kunci lain atau hapus sebagian pencarian.'
-            );
-        } else if (state.detailsUnavailable) {
-            setHistorySearchStatusV130(`${visibleCount} hasil dari data utama`, 'muted');
-        } else {
-            setHistorySearchStatusV130(`${visibleCount} dari ${total} laporan cocok`, 'muted');
+        if (pendingPage?.key === key && pendingPage.offset === targetOffset) return;
+        const request = ++pageRequest;
+        pendingPage = { key, offset: targetOffset };
+        showHistoryPageControls(list, null);
+        setHistorySearchStatusV130('Memuat riwayat...', 'loading');
+        try {
+            const result = await fetchInspectionHistory({ offset: targetOffset, query, start, end });
+            if (request !== pageRequest || user !== currentUser) return;
+            setInspectionHistoryPage(result, key);
+            pendingPage = null;
+            renderInspectionHistory();
+        } catch (error) {
+            if (request !== pageRequest || user !== currentUser) return;
+            pendingPage = null;
+            setHistorySearchStatusV130('Riwayat gagal dimuat. Coba lagi.', 'empty');
+            showHistoryPageControls(list, page);
+            console.warn(TAG, 'Gagal memuat halaman riwayat:', error);
         }
     }
 
@@ -10082,7 +9877,6 @@ console.log('✅ inspection.js v119 multi damage selection loaded');
 
     window.LianHistorySearchV130 = {
         render: applyHistorySearchFilterV130,
-        loadDetails: ensureHistorySearchDetailsLoadedV130,
         get query() { return state.query; },
         set query(value) {
             state.query = String(value || '');
