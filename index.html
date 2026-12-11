@@ -890,7 +890,7 @@ body { box-sizing: border-box; }
 <script src="js/state.js"></script>
 <script src="js/ui.js"></script>
 <script src="js/inspection-score.js"></script>
-<script src="js/inspection.js?v=20261018-23"></script>
+<script src="js/inspection.js?v=20261211-1"></script>
 <script src="js/offline-sync.js"></script>
 
 
@@ -1206,15 +1206,19 @@ function getTable(type) {
 
   const { data: categories } = await supabaseClient.from('categories').select('*');
   const { data: items } = await supabaseClient.from('items').select('*');
-  const { data: inspections } = await supabaseClient.from('inspections').select('*');
+  try {
+    const inspections = await fetchInspectionHistory();
+    allInspections = inspections.map(row => ({ ...row, __backendId: row.id }));
+    sheetInspections = inspections;
+  } catch (error) {
+    console.warn('Gagal memuat riwayat inspeksi:', error);
+  }
 
 			console.log('🟦 CATEGORIES RAW:', categories);
 console.log('🟩 ITEMS RAW:', items);
-console.log('🟨 INSPECTIONS RAW:', inspections);
 
 console.log('🟦 categories length:', categories?.length);
 console.log('🟩 items length:', items?.length);
-console.log('🟨 inspections length:', inspections?.length);
 
 if (items && items.length > 0) {
     console.log('🧪 SAMPLE ITEM:', items[0]);
@@ -1223,12 +1227,6 @@ if (items && items.length > 0) {
 if (categories && categories.length > 0) {
     console.log('🧪 SAMPLE CATEGORY:', categories[0]);
 }
-
-// 🔥 WAJIB TAMBAH INI
-allInspections = (inspections || []).map(i => ({
-  ...i,
-  __backendId: i.id
-}));
 
   // ================= USERS =================
   usersList = (users || []).map(u => ({
@@ -1242,7 +1240,6 @@ allInspections = (inspections || []).map(i => ({
   // ================= DATA LAIN =================
 sheetCategories = categories || [];
 sheetItems = items || [];
-sheetInspections = inspections || [];
 if (window.LianDataOrder) {
     window.LianDataOrder.normalizeLoadedData();
 }
