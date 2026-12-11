@@ -812,12 +812,32 @@ function canCurrentUserSeeInspection(rawInspection) {
     );
 }
 
+async function fetchInspectionHistory() {
+    const pageSize = 500;
+    const inspections = new Map();
+
+    for (let offset = 0; ; ) {
+        const { data, error } = await supabaseClient
+            .from('inspections')
+            .select('*')
+            .order('created_at', { ascending: false, nullsFirst: false })
+            .order('id', { ascending: false })
+            .range(offset, offset + pageSize - 1);
+
+        if (error) throw error;
+        if (data.length === 0) return [...inspections.values()];
+
+        for (const inspection of data) inspections.set(inspection.id, inspection);
+        offset += data.length;
+    }
+}
+
 function getVisibleHistoryInspections() {
     return (allInspections || [])
         .map(normalizeInspectionForReport)
         .filter(i => i && (i.vehiclePlate || i.vehicleType) && i.inspectionDate)
         .filter(canCurrentUserSeeInspection)
-        .sort((a, b) => new Date(a.inspectionDate || 0).getTime() - new Date(b.inspectionDate || 0).getTime());
+        .sort((a, b) => new Date(b.inspectionDate || 0).getTime() - new Date(a.inspectionDate || 0).getTime());
 }
 
 function updateHistoryHeaderLabel() {
@@ -4402,7 +4422,7 @@ async function restoreOfflineDraft(options = {}) {
     }
 
     // 🔥 RENDER DATA NORMAL
-    validInspections.slice().reverse().forEach(inspection => {
+    validInspections.forEach(inspection => {
         const inspDate = new Date(inspection.inspectionDate);
         const formattedDate = inspDate.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
         const formattedTime = inspDate.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
@@ -5611,14 +5631,9 @@ console.log('✅ inspection.js v30 batch photo report loaded');
 
         try {
             if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-                const { data, error } = await supabaseClient
-                    .from('inspections')
-                    .select('*')
-                    .order('created_at', { ascending: false });
-                if (!error && Array.isArray(data)) {
-                    allInspections = data;
-                    if (typeof sheetInspections !== 'undefined') sheetInspections = data;
-                }
+                const inspections = await fetchInspectionHistory();
+                allInspections = inspections.map(row => ({ ...row, __backendId: row.id }));
+                sheetInspections = inspections;
             }
         } catch (err) {
             console.warn('⚠️ Refresh history manual gagal:', err?.message || err);
